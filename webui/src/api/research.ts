@@ -83,6 +83,10 @@ export interface ResearchSession {
   events: Array<{ at: string; kind: string; text: string }>;
   /** Event history (append-only): display source of the research page event stream */
   eventLog: Array<{ at: string; kind: string; text: string }>;
+  /** Merge-window stamp for the wakeup queue (earliest still-pending event arrival; server-maintained, stripped from every API response - present in the type only to mirror the on-disk session shape) */
+  firstPendingAt?: number;
+  /** Isolation-window stamp for the wakeup queue (latest pending event arrival; refreshed on every enqueue, cleared on drain; server-maintained, stripped from every API response - present in the type only to mirror the on-disk session shape) */
+  lastPendingAt?: number;
   /** Stall sentinel bookkeeping (maintained by the server every 2s): stallSince set = no in-flight task and non-terminal state (reset while a training/eval/script/headless turn is running); lastStallAt = the last stall wakeup time (1h cooldown). The chat badge uses this to show the next auto-wakeup time in a silent period. */
   stallSince?: number;
   lastStallAt?: number;
@@ -148,6 +152,8 @@ export async function updateResearch(
     status?: ResearchStatus;
     budget?: { maxIterations: number };
     iterations?: ResearchIteration[];
+    /** Incremental ledger merge (update_research): field-level merge by index; entries/fields not mentioned survive as-is; entries carrying only an index are dropped */
+    iterationsUpsert?: Array<Partial<ResearchIteration> & { index: number }>;
     trainConfig?: ResearchTrainConfig;
   },
   /* scriptSaveHint: the terminal-state save reminder instruction returned by the server on a non-terminal -> done/escalated transition when the research has attached scripts (model-driven research does not close out through watcher events, so the update_research receipt is the only delivery channel); optional for the caller to consume. */

@@ -23,6 +23,16 @@ export interface ModelConfig {
   own?: boolean;
 }
 
+/** Real token usage reported by the server for one chat round (usage chunk of the final chunk; absent when the upstream does not honour stream_options.include_usage). Persisted on assistant messages for observation - toOpenAiShape does not carry it (it must never enter a request body). */
+export interface ChatUsage {
+  /** usage.prompt_tokens of the round: the whole request body including history replay - the billing-view input */
+  input?: number;
+  /** usage.completion_tokens of the round */
+  output?: number;
+  /** usage.prompt_tokens_details.cached_tokens: the prefix the upstream served from cache (billed at a discount) */
+  cached?: number;
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
@@ -38,6 +48,8 @@ export interface ChatMessage {
   toolCallId?: string;
   /** Non-fatal notices (single-turn context truncation etc.). Assistant messages only; display only. toOpenAiShape does not carry them: a notice folded into the content would persist in history, be repeated by the model, and be persisted again, forming a self-amplifying loop. */
   notice?: string;
+  /** Real server-reported usage of the round that produced this assistant message (observation only; never sent upstream). Absent when the upstream does not report usage. */
+  usage?: ChatUsage;
 }
 
 /** One tool call. arguments is a JSON string (parameter values are all strings) */
@@ -335,7 +347,7 @@ export async function streamChat(
     adapterUri?: string;
     signal?: AbortSignal;
   },
-): Promise<{ toolCalls: ToolCall[]; finishReason?: string; promptTokens?: number }> {
+): Promise<{ toolCalls: ToolCall[]; finishReason?: string; promptTokens?: number; completionTokens?: number; cachedTokens?: number }> {
   /* Stall watchdog: an upstream black hole (after connect: no response headers, no bytes, no disconnect) hangs fetch/read forever without any error, leaving the UI spinning. Two timeouts: headers not arriving (normal SSE returns them within seconds) and a long zero-byte stretch mid-stream (thinking models stream deltas continuously, so long silence means the link is dead). On trigger, abort the connection and throw explicitly so the error card prompts a resend. Shares the abort channel with the stop button; the stalled flag distinguishes user stop (silent return with received deltas) from timeout (flush then throw). */
   const HEADERS_STALL_MS = 120_000;
   const CHUNK_STALL_MS = 300_000;
@@ -419,6 +431,9 @@ export async function streamChat(
   let finishReason: string | undefined;
   /* Real prompt token count of this request (usage.prompt_tokens of the final chunk, present only when the server honours stream_options.include_usage); undefined = not reported, the caller must not rely on it */
   let promptTokens: number | undefined;
+  /* Output and cache-served prefix of the same usage chunk (observation channel; the cache figure exists only on upstreams that report prompt_tokens_details) */
+  let completionTokens: number | undefined;
+  let cachedTokens: number | undefined;
   /* Standard OpenAI streaming tool call channel: delta.tool_calls[] are keyed by index, id and function.name arrive in the first piece, arguments are appended piece by piece. Remote OpenAI-compatible APIs (e.g. api-inference) use this channel; the local deploy gateway writes calls as Qwen native tags into content for ToolCallSplitter. Both channels coexist, usually only one is active per stream, and parsing both does not duplicate (different sources). */
   const stdCalls = new Map<number, { id: string; name: string; args: string }>();
   const reader = res.body.getReader();
@@ -453,7 +468,11 @@ export async function streamChat(
         }
         /* parse gets its own try: the bare catch below only tolerates "half a JSON"; a business error (upstream error chunk) thrown in the same try would be swallowed and the fix becomes a no-op */
         type Delta = { reasoning_content?: unknown; content?: unknown; tool_calls?: unknown };
-        let chunk: { error?: unknown; usage?: { prompt_tokens?: unknown }; choices?: { finish_reason?: unknown; delta?: Delta }[] };
+        let chunk: {
+          error?: unknown;
+          usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: { cached_tokens?: unknown } };
+          choices?: { finish_reason?: unknown; delta?: Delta }[];
+        };
         try {
           chunk = JSON.parse(payload);
         } catch {
@@ -471,6 +490,9 @@ export async function streamChat(
         const choice: { finish_reason?: unknown; delta?: Delta } = chunk.choices?.[0] ?? {};
         /* The usage chunk carries no choices (empty array): it never touches finishReason or the deltas */
         if (typeof chunk.usage?.prompt_tokens === 'number' && chunk.usage.prompt_tokens > 0) promptTokens = chunk.usage.prompt_tokens;
+        if (typeof chunk.usage?.completion_tokens === 'number' && chunk.usage.completion_tokens > 0) completionTokens = chunk.usage.completion_tokens;
+        const detail = chunk.usage?.prompt_tokens_details;
+        if (detail && typeof detail === 'object' && typeof detail.cached_tokens === 'number' && detail.cached_tokens > 0) cachedTokens = detail.cached_tokens;
         if (typeof choice.finish_reason === 'string' && choice.finish_reason) finishReason = choice.finish_reason;
         const delta: Delta = choice.delta ?? {};
         const reasoning = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : '';
@@ -535,5 +557,5 @@ export async function streamChat(
   }
   /* When the watchdog fires mid-stream: the tail is flushed and received deltas are kept, but the stream is dead; flush, then throw an explicit timeout error so the caller renders the error card prompting a resend. */
   if (stalled) throw stallError();
-  return { toolCalls, finishReason, promptTokens };
+  return { toolCalls, finishReason, promptTokens, completionTokens, cachedTokens };
 }

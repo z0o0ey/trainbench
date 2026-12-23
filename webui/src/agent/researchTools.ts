@@ -30,10 +30,11 @@ export const RESEARCH_GUIDE = [
   '- After the interview use create_research to create the Auto Research session (it then suspends during training and events wake you automatically), prepare the first data version (preprocessing script via run_script / Challenger components), and once the data is ready start the first training round with start_train (a start approval is shown once).',
   '- Boundary between launch forms: iteration training inside the Auto Research loop uses start_train (starts after approval, events continue automatically); ordinary requests the user makes outside the Auto Research loop (small talk, questions, one-off task creation) always go through create_* - the "go to view" button lets the user navigate and click start; never start on the user\'s behalf and never bypass it with a background script. Escalate to direct execution only when the user explicitly says "start it directly / no need to wait for my confirmation".',
   '- Align the training method with the user during the interview: SFT, preference-pair training (start_train task_type=rl with dpo etc., building chosen/rejected from trajectories or multiple attempts at the same prompt) and online RL (grpo etc., which needs a reward in the training loop - the orm channel or a verifier, a different thing from the Auto Research metric) are all in scope. Auto Research evaluation is always done offline on checkpoints after training and need not be embedded in the training loop. For code rather than CLI, use the run_* entries of swift.dev.recipe (read_skill recipe-guide.md).',
-  '- Before a turn ends you must be in one of three states, otherwise Auto Research stalls and nobody wakes you: (1) a background task is in flight (run_script script / start_train training - the terminal event wakes you automatically); (2) an approval card is waiting for the user (triggered by calling the tool directly, e.g. start_train - do not say "waiting for approval" in text: that shows no card and produces no event); (3) Auto Research has reached a terminal state (done / escalated / stopped) with a summary given. Decisions the user must make go into the reply as questions, but actions that can advance this turn (run a script, start training) are always launched first. After launching a background script the turn wraps up and waits for the wakeup - do not stay in the turn polling read_script_log; it is for interim diagnosis only (suspected drift or failure attribution).',
-  '- Every iteration record a note with update_research (what changed, why) and maintain the iterations array (bring index/dataVersion/trainTaskId/score back as-is, then add the new entry). The record info carried in event text is authoritative on the server: read the latest session before changing it.',
+  '- Before a turn ends you must be in one of three states, otherwise Auto Research stalls and nobody wakes you: (1) a background task is in flight (run_script script / start_train training - the terminal event wakes you automatically); (2) an approval card is waiting for the user (triggered by calling the tool directly, e.g. start_train - do not say "waiting for approval" in text: that shows no card and produces no event); (3) Auto Research has reached a terminal state (done / escalated / stopped) with a summary given. Decisions the user must make go into the reply as questions, but actions that can advance this turn (run a script, start training) are always launched first. After launching a background script the turn wraps up and waits for the wakeup - do not stay in the turn polling read_script_log; it is for interim diagnosis only (suspected drift or failure attribution). Every poll is a full LLM round that replays the whole conversation - a 35-minute training window polled every minute burns ~35 full-history rounds of tokens; the server enforces this: after 4 same-target status queries in one turn the rest are cut off with a poll-guard receipt and the turn ends - the wakeup event is free.',
+  '- Every iteration record a note with update_research (what changed, why) and maintain the iterations array incrementally (send only the entries you change as iterations_upsert; the server merges by index and untouched fields survive as-is - never echo the whole array back). The record info carried in event text is authoritative on the server: the update receipt carries a ledger digest for re-anchoring.',
   '- When the metric uses custom scoring (metric_kind=custom): the training-completion event hands evaluation back to you - run your own scoring script on the latest checkpoint with run_script (the script completion notifies automatically), write the score into that iteration\'s score, and judge success against the threshold yourself; evalscope benchmarks are evaluated automatically by the platform.',
   '- Challenger data-generation components first: list_challengers shows the available components, install_challenger installs one into the workspace, then run it with run_script (with args); only when unsuitable read the component source with read_file and inherit/modify it with edit_file. Guardrails cannot be removed: the eval set is frozen (generation components never read eval data); new data must land in a new version directory; generated data must pass row-level validation before training.',
+  '- Batch independent tool calls: issue every read-style call whose input does not depend on a pending result (read_task_log, read_script_log, read_file, list_checkpoints, env_info, list_challengers) in the same turn as parallel tool calls - each turn replays the whole history to the model, so one turn carrying three calls costs roughly a third of three turns. Only calls whose input depends on a previous result (read then write, score then record) wait for the next turn.',
   '- Keep the research surface bounded; do not turn Auto Research into source archaeology: swift templates/losses/data pipelines are existing framework capabilities - trust and use them directly; do not read_swift_source to self-verify internal behavior. Data validation stops at three checks (encodable, carries supervision tokens, within max_length). Evaluation benchmarks present in the dataset registry are left to the platform (evalscope); only metrics the platform lacks get a custom scoring script. When investigative scripts (probes/audits) exceed three or four, stop and advance the main training line first.',
   '- Milestones must be recorded: after each completed data version (constructed + validated) and each key diagnostic conclusion, record it in iterations with update_research (index/dataVersion/note alone are fine) before moving on - the Auto Research page\'s progress visibility, recovery after a stall and stall-wakeup localization all depend on this record; working without recording hides the progress.',
   '- Persist pitfalls and conclusions in workspace/EXPERIMENTS.md: once a root cause is confirmed by troubleshooting, prepend three lines "symptom / root cause / fix" to the top of the file (read then rewrite, or insert at the top with edit_file); when Auto Research wraps up also record the experimental conclusions (data version x score x trade-offs). The head of this file is injected into your context permanently and carries across Auto Research sessions - read it before starting a new iteration to avoid repeating a fixed pitfall.',
@@ -153,7 +154,7 @@ metric_name: {
         });
         return [
           `Auto Research session created: ${session.id} (status preparing). Visible on the "Auto Research" page.`,
-          `Next: prepare the first data version -> start_train for the first round (one start approval is shown) -> update_research to attach iterations[{index:0, train_task_id, data_version}] and set training.`,
+          `Next: prepare the first data version -> start_train for the first round (one start approval is shown) -> update_research to attach iterations_upsert[{index:0, train_task_id, data_version}] and set training.`,
           `During training you are woken by events automatically (completion -> automatic evaluation; failure / loss of contact -> with logs); event-driven decisions all return to this session.`,
         ].join('\n');
       } catch (e) {
@@ -168,7 +169,7 @@ metric_name: {
       function: {
         name: 'update_research',
         description:
-          'Maintain the Auto Research session: append/update iteration entries (send the whole iterations array back; read the latest first), set the status, update the training config or the budget. ' +
+          'Maintain the Auto Research session: append/update iteration entries (incremental: send only the entries you change via iterations_upsert; the server merges by index and untouched fields survive as-is), set the status, update the training config or the budget. ' +
           'Every iteration must record a note (what changed, why)',
         parameters: {
           type: 'object',
@@ -180,9 +181,9 @@ metric_name: {
               enum: ['preparing', 'training', 'evaluating', 'deciding', 'done', 'escalated', 'stopped'],
               description: 'New status (set after event decisions: training started -> training; finished -> done; budget exhausted -> escalated)',
             },
-            iterations: {
+            iterations_upsert: {
               type: 'array',
-              description: 'The whole Auto Research record (bring the server-side entries back as-is + new entries/changes); index is required',
+              description: 'Incremental iteration updates: only the entries you change, merged by index on the server (a new index creates the entry; fields not mentioned keep their current value - watcher fields evaluated_ckpt/last_eval_step are server-owned, never echo them)',
               items: {
                 type: 'object',
                 properties: {
@@ -192,8 +193,6 @@ metric_name: {
                   eval_task_id: { type: 'string' },
                   score: { type: 'number' },
                   note: { type: 'string', description: 'What changed this round and why' },
-                  evaluated_ckpt: { type: 'string', description: 'Bring back as read from the server (watcher dedup field; never make one up)' },
-                  last_eval_step: { type: 'integer', description: 'Bring back as read from the server (watcher dedup field; never make one up)' },
                 },
                 required: ['index'],
               },
@@ -208,7 +207,6 @@ metric_name: {
     async (args) => {
       try {
         const id = str(args.session_id);
-        const current = await getResearch(id);
         const tc = (args.train_config ?? null) as Record<string, unknown> | null;
         const params: Record<string, string | number | boolean> = {};
         if (tc) {
@@ -216,21 +214,23 @@ metric_name: {
             if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') params[k] = v;
           }
         }
-        const iterations: ResearchIteration[] = Array.isArray(args.iterations)
-          ? args.iterations
-              .filter((x: Record<string, unknown>) => x && Number.isInteger(x.index))
-              .map((x: Record<string, unknown>) => ({
+        /* Incremental upsert: entries not sent keep their server-side value (incl. the watcher dedupe fields, which the tool no longer asks for) */
+        const iterationsUpsert: Array<Partial<ResearchIteration> & { index: number }> | undefined = Array.isArray(
+          args.iterations_upsert,
+        )
+          ? (args.iterations_upsert as Record<string, unknown>[])
+              .filter((x) => x && Number.isInteger(x.index))
+              .map((x) => ({
                 index: Number(x.index),
                 ...(str(x.data_version) ? { dataVersion: str(x.data_version) } : {}),
                 ...(str(x.train_task_id) ? { trainTaskId: str(x.train_task_id) } : {}),
                 ...(str(x.eval_task_id) ? { evalTaskId: str(x.eval_task_id) } : {}),
-                ...(Number.isFinite(Number(x.score)) ? { score: Number(x.score) } : {}),
+                ...(x.score !== null && x.score !== undefined && x.score !== '' && Number.isFinite(Number(x.score))
+                  ? { score: Number(x.score) }
+                  : {}),
                 ...(str(x.note) ? { note: str(x.note) } : {}),
-                /* Watcher dedup field pass-through: a lost watcher would start duplicate evaluations for the same ckpt/step */
-                ...(str(x.evaluated_ckpt) ? { evaluatedCkpt: str(x.evaluated_ckpt) } : {}),
-                ...(Number.isInteger(x.last_eval_step) ? { lastEvalStep: Number(x.last_eval_step) } : {}),
               }))
-          : current.iterations;
+          : undefined;
         /* Terminal-state save reminder: the server returns it in the response when entering a terminal state with a linked script (the only delivery channel for self-driven research); spliced into the receipt so the model's reply carries the script page link in the same turn */
         let saveHint = '';
         const s = await updateResearch(id, {
@@ -239,7 +239,7 @@ metric_name: {
           modelId: model,
           ...(typeof args.status === 'string' ? { status: args.status as never } : {}),
           ...(str(args.name) ? { name: str(args.name) } : {}),
-          iterations,
+          ...(iterationsUpsert ? { iterationsUpsert } : {}),
           ...(Number.isInteger(args.max_iterations) && Number(args.max_iterations) > 0
             ? { budget: { maxIterations: Number(args.max_iterations) } }
             : {}),
@@ -263,7 +263,14 @@ metric_name: {
             saveHint = h;
           },
         });
-        return [`Updated: ${s.id} status ${s.status}, ${s.iterations.length} iterations.`, saveHint]
+        return [
+          `Updated: ${s.id} status ${s.status}, ${s.iterations.length} iterations.`,
+          /* Ledger digest: the tool no longer echoes the whole array, so this is the model's re-anchoring view of the server-side record */
+          ...s.iterations.map(
+            (x) => `- iter${x.index} data ${x.dataVersion ?? '-'} score=${x.score ?? '-'} · ${(x.note ?? '').slice(0, 40)}`,
+          ),
+          saveHint,
+        ]
           .filter(Boolean)
           .join('\n');
       } catch (e) {
@@ -462,17 +469,18 @@ metric_name: {
           ...(!remote && rayAddress ? { rayAddress } : {}),
           ...(tc?.plugins?.length ? { plugins: tc.plugins } : {}),
         });
-        /* Attached to the Auto Research record: existing entries returned as-is + this one */
-        const iterations = [
-          ...session.iterations.filter((x) => x.index !== iterationIndex),
-          {
-            index: iterationIndex,
-            dataVersion,
-            trainTaskId: trainId,
-            ...(str(args.note) ? { note: str(args.note) } : {}),
-          },
-        ].sort((a, b) => a.index - b.index);
-        await updateResearch(sessionId, { iterations, status: 'training' });
+        /* Attached to the Auto Research record: one incremental upsert for this round (field-level merge by index on the server) */
+        await updateResearch(sessionId, {
+          status: 'training',
+          iterationsUpsert: [
+            {
+              index: iterationIndex,
+              dataVersion,
+              trainTaskId: trainId,
+              ...(str(args.note) ? { note: str(args.note) } : {}),
+            },
+          ],
+        });
         return [
           `Training task ${trainId} started, iteration ${iterationIndex} attached, session set to training.`,
           'Evaluation runs automatically on completion and wakes you; failure / loss of contact also wakes you with logs. You can wrap up this reply now.',

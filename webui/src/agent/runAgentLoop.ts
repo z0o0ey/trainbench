@@ -1,6 +1,6 @@
 // Copyright (c) ModelScope Contributors. All rights reserved.
 
-import { streamChat, type ChatMessage, type DeltaParts, type ToolCall } from '../api/models';
+import { streamChat, type ChatMessage, type ChatUsage, type DeltaParts, type ToolCall } from '../api/models';
 import { MAX_TOOL_ROUNDS } from './builtin';
 import { contextReserveTokens, DEFAULT_CONTEXT_TOKENS, estimateTokens, recordPromptTokens } from './history';
 import { executeToolCall, toolSchemas, type AgentTool, type ToolContext } from './tools';
@@ -19,6 +19,8 @@ export interface AgentLoopEvents {
   onError: (text: string) => void;
   /** Non-fatal notice (e.g. reply truncated by length): the caller appends it to the tail of the tail message without dropping received content - separate from onError's replace semantics. */
   onNotice?: (text: string) => void;
+  /** Real server-reported usage of the streaming round that just finished (absent fields = upstream did not report). Fires once per round after streamChat returns; the caller attaches it to the assistant message this round is building. */
+  onUsage?: (usage: ChatUsage) => void;
   /** Returns the full model-view history after each round (including this round's assistant/tool messages). Callers that need to persist the conversation verbatim or continue it later (page assistants) sync their own copy; do not pass it otherwise - the event itself persists no state. */
   onRound?: (history: ChatMessage[]) => void;
 }
@@ -46,6 +48,55 @@ export interface AgentLoopOptions {
 const DEFAULT_HISTORY_BUDGET_TOKENS = DEFAULT_CONTEXT_TOKENS - contextReserveTokens(DEFAULT_CONTEXT_TOKENS);
 /** Trigger granularity of budget truncation: tool results shorter than this are not worth truncating (little would be saved) */
 const TRIM_MIN_CHARS = 2000;
+
+/* Per-call hard cap of one tool receipt, applied at the loop's single funnel before the result enters history. trimHistoryForBudget only fires under real budget pressure; this cap is unconditional and bounds a single oversized result (one giant receipt would blow the budget in one round). Read-style tools get a wider cap - their whole point is bulk content - and are expected to re-fetch with narrower parameters. */
+const RECEIPT_CAP_CHARS: Record<string, number> = {
+  read_file: 24000,
+  read_swift_source: 24000,
+  read_skill: 24000,
+  read_task_log: 12000,
+  read_script_log: 12000,
+};
+const RECEIPT_DEFAULT_CAP_CHARS = 8000;
+
+/* Poll guard: status queries on the same target (same script/task log, or an identical shell command) repeated inside one turn burn one full-history LLM round per poll - a 35-minute training window polled every minute is ~35 replays of the entire conversation. The receipt already tells the model the wakeup is automatic; when it keeps polling anyway, stop executing and end the turn - the completion event will wake it for free. Counted per turn: a fresh wakeup turn always gets a few diagnostic reads (failure attribution drifts the tail, so repeated reads are legitimate there). */
+const POLL_GUARD_MAX = 4;
+
+/** Signature of a repeatable status query, or null for tools the guard never applies to. tail/limit are deliberately excluded: polling often varies them to dodge a strict signature while meaning the same query. */
+function pollSignature(call: ToolCall): string | null {
+  if (call.name === 'read_script_log' || call.name === 'read_task_log') {
+    try {
+      const a = JSON.parse(call.arguments || '{}') as { task_id?: string };
+      return `${call.name}:${a.task_id ?? ''}`;
+    } catch {
+      return `${call.name}:?`;
+    }
+  }
+  if (call.name === 'shell') {
+    try {
+      const a = JSON.parse(call.arguments || '{}') as { command?: string };
+      const cmd = String(a.command ?? '').replace(/\s+/g, ' ').trim();
+      return cmd ? `shell:${cmd}` : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Hard-clamp a single tool receipt: keep the head (2/3) and the tail (1/3) with an elision marker between them. The head carries the beginning of a file / the first log lines; the tail the latest ones - logs and reports read backwards, and a head-only cut threw away exactly the end the model most often needed. Each side cuts on a line boundary when a reasonable one exists near its target; an ultra-long single line falls back to a hard cut. The marker names both sides' sizes and the re-fetch path, so the model knows what is missing instead of mistaking the kept parts for the whole. */
+function clampReceipt(call: ToolCall, text: string): string {
+  const cap = RECEIPT_CAP_CHARS[call.name] ?? RECEIPT_DEFAULT_CAP_CHARS;
+  if (text.length <= cap) return text;
+  const headTarget = cap - Math.floor(cap / 3);
+  const tailTarget = Math.floor(cap / 3);
+  const nlHead = text.lastIndexOf('\n', headTarget);
+  const head = text.slice(0, nlHead > headTarget * 0.5 ? nlHead : headTarget);
+  const tailStartRaw = text.length - tailTarget;
+  const nlTail = text.indexOf('\n', tailStartRaw);
+  const tail = text.slice(nlTail === -1 ? tailStartRaw : nlTail + 1);
+  return `${head}\n…[receipt truncated: kept first ${head.length} and last ${tail.length} of ${text.length} chars; re-fetch with narrower parameters (offset/limit/tail) if you need the middle]\n${tail}`;
+}
 
 /** Budget truncation: over budget, starting from the oldest tool result, keep head/tail (1200/800 chars each), replace the middle with an omission note and refetch pointer, until back within budget. Only the history sent to the model changes - persistence/rendering goes through the caller per message (events.onToolResult); verbatim is unaffected. */
 function trimHistoryForBudget(
@@ -81,6 +132,8 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<void> {
   const schemas = toolSchemas(tools);
   const budgetTokens = opts.historyBudgetTokens ?? DEFAULT_HISTORY_BUDGET_TOKENS;
   let history = opts.history;
+  /* Per-turn counter for the poll guard: sig -> executions so far */
+  const pollCounts = new Map<string, number>();
   /* Whether this round still carries tool calls: used on round-cap exit to tell 'silent cap' from a natural final round */
   let lastHadTools = false;
 
@@ -120,6 +173,10 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<void> {
         finishReason = r.finishReason;
         /* Calibrate the estimate with the server's real prompt_tokens; absent usage (older/strict upstreams) leaves the estimate untouched */
         recordPromptTokens(model, r.promptTokens, estimateTokens(sent, model));
+        /* Observation channel: forward the real usage to the caller (the assistant message being built carries it once persisted) */
+        if (r.promptTokens !== undefined || r.completionTokens !== undefined || r.cachedTokens !== undefined) {
+          events.onUsage?.({ input: r.promptTokens, output: r.completionTokens, cached: r.cachedTokens });
+        }
         if (
           finishReason === 'length' &&
           !toolCalls.length &&
@@ -158,13 +215,31 @@ export async function runAgentLoop(opts: AgentLoopOptions): Promise<void> {
         toolCalls,
       };
       history = [...history, assistantMsg];
+      /* Poll guard state for this batch: once tripped, the remaining calls in the batch get guard receipts too (tool_calls and tool messages must stay paired) and the turn ends - executing them would just feed more identical history into the next round. */
+      let pollGuardTripped = false;
       for (const call of toolCalls) {
         /* Stop semantics: a tool already executing runs to completion (cutting a write mid-way is worse), but the unstarted ones in the same batch no longer run - a placeholder result keeps tool_calls and tool messages paired (a dangling tool_call makes the continuation request rejected under the OpenAI protocol). */
+        const guardSig = pollGuardTripped ? pollSignature(call) : pollSignature(call);
+        const guardCount = guardSig ? (pollCounts.get(guardSig) ?? 0) + 1 : 0;
+        if (guardSig) pollCounts.set(guardSig, guardCount);
+        if (guardSig && (pollGuardTripped || guardCount > POLL_GUARD_MAX)) {
+          pollGuardTripped = true;
+          const result = `[poll-guard] "${call.name}" on the same target has already been queried ${POLL_GUARD_MAX} times this turn. The conversation is woken automatically when the background task reaches a terminal state - further polls replay the whole history as full LLM rounds without new information. End the turn now and wait for the completion event.`;
+          history = [...history, { role: 'tool', content: result, toolCallId: call.id }];
+          events.onToolResult(call, result);
+          continue;
+        }
         const result = opts.signal?.aborted
           ? '(the user stopped this turn, the tool was not executed)'
-          : await executeToolCall(tools, call, ctx);
+          : clampReceipt(call, await executeToolCall(tools, call, ctx));
         history = [...history, { role: 'tool', content: result, toolCallId: call.id }];
         events.onToolResult(call, result);
+      }
+      if (pollGuardTripped) {
+        /* Receipts are all paired above, so this is not a silent cap; the guard text in the tail receipt tells the model why the turn stopped. */
+        lastHadTools = false;
+        events.onNotice?.('[poll-guard] repeated same-target status queries cut off; the turn ended to avoid full-history replays while the background task runs.');
+        break;
       }
       /* Only tool rounds continue: this history is the next round's input, synced to the persister */
       events.onRound?.(history);

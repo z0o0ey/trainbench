@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentTool, ToolContext } from '../src/agent/tools';
-import type { ChatMessage, ToolCall } from '../src/api/models';
+import type { ChatMessage, ChatUsage, ToolCall } from '../src/api/models';
 import { runAgentLoop } from '../src/agent/runAgentLoop';
 import { compressHistory, estimateTokens, setSummaryStorage, contextReserveTokens, type SummaryStorage } from '../src/agent/history';
 import {
@@ -19,6 +19,7 @@ import {
 } from '../src/agent/builtin';
 import { webSearchTool } from '../src/agent/builtin';
 import { RESEARCH_GUIDE, researchTools } from '../src/agent/researchTools';
+import { archiveResearchReceipts } from '../src/agent/wakeup';
 import { HOME_SYSTEM, homeTools, moduleTaskTools, type CreatedLink } from '../src/agent/taskTools';
 import { listSkills, buildSkillsSystem } from '../src/api/skills';
 import { replyLanguageSystem, setCurrentLocale } from '../src/i18n/static';
@@ -432,19 +433,24 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
         broadcast({ type: 'turn-done', conv, model, error: 'turns unreadable' });
         return;
       }
-      const dialogue = [...bucketHistory, opts.userMsg];
+      const dialogue = archiveResearchReceipts([...bucketHistory, opts.userMsg]);
+      /* Closed-iteration receipts archived to one-liners first (see archiveResearchReceipts): cheaper history enters compressHistory, so budget trimming fires later and less often - at large context settings (262k+) it may never fire in an 8-iteration run, while at 100k it still fires occasionally (assistant texts and args are not archivable) */
       const contextTokens = opts.contextTokens ?? deps.contextTokens();
       /* Exhibition limits ride on every turn's system block (page turns assemble theirs in the browser, wakeup turns here) */
       const systemBlocks: ChatMessage[] = deps.isExpo()
         ? [...opts.system, { role: 'system', content: EXPO_LIMITS }]
         : opts.system;
+      /* Dynamic lessons injection (head of workspace/EXPERIMENTS.md): computed before compression so its size shares the budget */
+      const experimentsHead = deps.readExperimentsHead();
       const compressed = await compressHistory({
         convId: conv,
         modelId: bucket,
         dialogue,
         ...(opts.apiKey ? { apiKey: opts.apiKey } : {}),
-        /* The fixed system (guides/skills docs) shares the context budget with the conversation: the threshold must subtract it */
-        reservedTokens: estimateTokens(systemBlocks, bucket),
+        /* The fixed system (guides/skills docs) shares the context budget with the conversation: the threshold must subtract it. The tail experiments injection is fixed-size standing content too (a few k tokens) - counted in, or the threshold would quietly widen by its size */
+        reservedTokens:
+          estimateTokens(systemBlocks, bucket) +
+          (experimentsHead ? estimateTokens([{ role: 'system', content: experimentsHead }], bucket) : 0),
         contextTokens,
       });
       if (!isCurrent()) {
@@ -452,7 +458,14 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
         notifySevered(conv, model);
         return;
       }
-      const history: ChatMessage[] = [...systemBlocks, ...compressed];
+      /* Dynamic injection rides at the TAIL of the dialogue, not the system block: EXPERIMENTS.md changes whenever the model writes lessons, and a changed middle block would invalidate the cached prefix for everything after it on every such turn. At the tail only the injection line itself ever moves; the system block and the whole verbatim history above it stay byte-stable for the upstream prefix cache. Page turns and wakeup turns get it through the same shared core, so their assembly no longer drifts on this block. */
+      const history: ChatMessage[] = [
+        ...systemBlocks,
+        ...compressed,
+        ...(experimentsHead
+          ? [{ role: 'system' as const, content: `## Past experiments and pitfalls (head of workspace/EXPERIMENTS.md, newest first; read the whole file with read_file for older entries)\n${experimentsHead}` }]
+          : []),
+      ];
       appendTurn(conv, bucket, opts.userMsg);
       /* The wakeup turn's synthesized user message appears live in the open page's view (page turns append locally already; the SSE side dedups) */
       broadcast({ type: 'user', conv, model, message: opts.userMsg });
@@ -460,6 +473,8 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
       let accReasoning = '';
       let accToolCalls: ToolCall[] = [];
       let pendingNotice = '';
+      /* Real usage of the streaming round feeding the message being built (onUsage arrives after streamChat, before any flush that follows); cleared with the flush so a round without usage never inherits the previous round's numbers */
+      let pendingUsage: ChatUsage | undefined;
       const flushAssistant = (): void => {
         if (!acc && !accReasoning && !accToolCalls.length) return;
         const msg: ChatMessage = {
@@ -469,6 +484,7 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
           ...(pendingNotice ? { notice: pendingNotice } : {}),
           ...(accReasoning ? { reasoning: accReasoning } : {}),
           ...(accToolCalls.length ? { toolCalls: accToolCalls } : {}),
+          ...(pendingUsage ? { usage: pendingUsage } : {}),
         };
         appendTurn(conv, bucket, msg);
         broadcast({ type: 'assistant', conv, model, message: msg });
@@ -476,6 +492,7 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
         accReasoning = '';
         accToolCalls = [];
         pendingNotice = '';
+        pendingUsage = undefined;
       };
       await runAgentLoop({
         model,
@@ -524,6 +541,10 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
           onNotice: (noticeText) => {
             /* Non-fatal notices (truncation etc.) persist with the next assistant message (dedicated notice field): keep them even when there is no content */
             if (noticeText) pendingNotice = pendingNotice ? `${pendingNotice}\n\n${noticeText}` : noticeText;
+          },
+          onUsage: (usage) => {
+            /* Real usage of the round that just finished: attached to the assistant message this aggregation is building */
+            pendingUsage = usage;
           },
         },
       });
@@ -606,11 +627,7 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
           if (running.get(key)?.turnId === turnId) running.delete(key);
           return;
         }
-        /* Wakeup turn assembly: research guide + lessons file + task/action guide + skills index (one-line purpose + read_skill expands the body on demand). Toolset = the full research set (workspace + research + home + standing query tools). */
-        const experimentsHead = deps.readExperimentsHead();
-        const lessonsSystem = experimentsHead
-          ? `## Past experiments and pitfalls (head of workspace/EXPERIMENTS.md, newest first; read the whole file with read_file for older entries)\n${experimentsHead}`
-          : '';
+        /* Wakeup turn assembly: research guide + task/action guide + skills index (one-line purpose + read_skill expands the body on demand). The EXPERIMENTS.md lessons head is injected by the shared core at the dialogue tail (cache-friendly), so it is not part of the system block here. Toolset = the full research set (workspace + research + home + standing query tools). */
         let skillsSystem = '';
         try {
           skillsSystem = buildSkillsSystem(await listSkills());
@@ -624,7 +641,6 @@ export function createTurnEngine(deps: TurnEngineDeps): TurnEngineHandle {
             /* Reply language follows the UI locale (read live from machine preferences); wakeup turns have no page-side assembly, so the instruction is added here */
             { role: 'system', content: replyLanguageSystem(deps.uiLocale()) },
             { role: 'system', content: RESEARCH_GUIDE },
-            ...(lessonsSystem ? [{ role: 'system' as const, content: lessonsSystem }] : []),
             { role: 'system', content: HOME_SYSTEM },
             { role: 'system', content: WORKBENCH_GUIDE },
             ...(skillsSystem ? [{ role: 'system' as const, content: skillsSystem }] : []),

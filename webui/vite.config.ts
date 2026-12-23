@@ -3253,6 +3253,8 @@ interface ResearchSession {
   events: Array<{ at: string; kind: string; text: string }>;
   /** Event history (append-only; display source of the research page event stream; same cap of 200) */
   eventLog: Array<{ at: string; kind: string; text: string }>;
+  /* Merge-window stamp: Date.now() when the queue went empty -> non-empty (set by pushResearchEvent, cleared by takeResearchEvents). Readers fall back with ?? now - old session files lack the field. */
+  firstPendingAt?: number;
   /* Stall sentinel bookkeeping: stallSince = start of the continuous no-in-flight-tasks period (ms timestamp, reset to zero whenever anything is in flight); lastStallAt = time of the last stall event (1h cooldown to prevent event flooding). Old session files lack both fields - readers all fall back with ?? 0. */
   stallSince?: number;
   lastStallAt?: number;
@@ -3408,40 +3410,79 @@ function researchNow(): string {
   return localStamp();
 }
 
-function pushResearchEvent(id: string, kind: string, text: string): Promise<void> {
+/* Merge window of the wakeup queue: a burst landing within the window (train-done + script event, several transitions in one watcher tick) is delivered as ONE synthetic user message instead of one wakeup turn each - the turn, not the event text, is the dominant token cost. Both consumers (turnTimer tick and the chat page's consume=1 poll) share the guard via takeResearchEvents; the stamp is lost on restart / pre-existing sessions lack it, and the ?? 0 fallback ("arrived long ago") drains immediately. */
+const RESEARCH_MERGE_WINDOW_MS = 30_000;
+/* Isolation window: a lone event (serial chains - the typical custom loop fires one event per ~90s) releases after this much silence instead of waiting out the full merge window; a burst keeps refreshing lastPendingAt, so the merge window still batches it. The turnTimer ticks every 5s, so the effective first-response latency of a lone event is one tick (5-10s) instead of one merge window (30-35s). */
+const RESEARCH_ISOLATION_WINDOW_MS = 5_000;
+
+function pushResearchEvent(
+  id: string,
+  kind: string,
+  text: string,
+  opts: { notifyOnly?: boolean } = {},
+): Promise<void> {
   return mutateResearch(id, (s) => {
     const e = { at: researchNow(), kind, text };
-    s.events.push(e);
-    if (s.events.length > 200) s.events.splice(0, s.events.length - 200);
+    /* notifyOnly: display history only - informational events (during-eval trend, parallel interim notice) must not wake a turn the model can do nothing with */
+    if (!opts.notifyOnly) {
+      if (!s.events.length) s.firstPendingAt = Date.now();
+      s.lastPendingAt = Date.now();
+      s.events.push(e);
+      if (s.events.length > 200) s.events.splice(0, s.events.length - 200);
+    }
     s.eventLog.push(e);
     if (s.eventLog.length > 200) s.eventLog.splice(0, s.eventLog.length - 200);
   }).then(() => undefined);
 }
 
-/** Take the research session's pending events (consume = delete); the only consumer is turnTimer (starts engine wakeup turns) */
+/** Take the research session's pending events (consume = delete). Consumers: the turnTimer (starts engine wakeup turns) and the chat page's consume=1 poll - both go through here, so the merge windows gate them uniformly. Two-window release: take nothing while the backlog is younger than the merge window AND the newest event is inside the isolation window (a burst mid-stream); a lone event goes silent past the isolation window and drains immediately, while a sustained burst hits the merge-window ceiling and drains as one batch. Within the window nothing is taken (the caller sees an empty queue and retries next tick/poll); taken stamps clear on drain. A lost stamp (restart / pre-existing session) falls back to "arrived long ago" and drains immediately. */
 async function takeResearchEvents(id: string): Promise<ResearchSession['events']> {
   let taken: ResearchSession['events'] = [];
   await mutateResearch(id, (x) => {
+    if (
+      x.events.length &&
+      Date.now() - (x.firstPendingAt ?? 0) < RESEARCH_MERGE_WINDOW_MS &&
+      Date.now() - (x.lastPendingAt ?? 0) < RESEARCH_ISOLATION_WINDOW_MS
+    )
+      return;
     taken = x.events;
     x.events = [];
+    x.firstPendingAt = undefined;
+    x.lastPendingAt = undefined;
   }, { touch: false });
   return taken;
 }
 
-/** Take that conversation's pending script events (consume = delete + persisted in sync); the only consumer is turnTimer */
+/** Take that conversation's pending script events (consume = delete + persisted in sync); the only consumer is turnTimer. Merge discipline: a single pending event releases immediately (a script completion usually demands an action, and the serial chain would otherwise pay a full window of pure latency), and only a pile-up is held for one window so parallel-eval bursts merge into one wakeup turn. Research-channel windows live in takeResearchEvents - the two queues are independent. */
+const CONV_EVENT_MERGE_WINDOW_MS = 10_000;
+/* Stamp per conv, set on first sight of a pile-up (in-memory only; a restored queue re-stamps on the next tick, which just adds one window of delay - the safe direction) */
+const convPendingAt = new Map<string, number>();
 function takeConvEvents(conv: string): { text: string; modelId?: string }[] {
-  const events = convEvents.get(conv) ?? [];
+  const queue = convEvents.get(conv) ?? [];
+  if (!queue.length) {
+    convPendingAt.delete(conv);
+    return [];
+  }
+  if (queue.length > 1) {
+    const stamped = convPendingAt.get(conv);
+    if (stamped === undefined) {
+      convPendingAt.set(conv, Date.now());
+      return [];
+    }
+    if (Date.now() - stamped < CONV_EVENT_MERGE_WINDOW_MS) return [];
+  }
   convEvents.delete(conv);
+  convPendingAt.delete(conv);
   saveWakeup();
-  return events;
+  return queue;
 }
 
 /* Turn engine handle (created in configureServer): a module-level variable so middleware (turn submit, SSE subscribe, approval API) and the watcher (stall in-flight check) can reference it. */
 let engine: TurnEngineHandle | null = null;
 
-/** List omits events / eventLog (fetched separately for payload size) */
+/** List omits events / eventLog / firstPendingAt / lastPendingAt (server-internal bookkeeping; fetched separately for payload size) */
 function publicResearchSession(s: ResearchSession) {
-  const { events: _events, eventLog: _log, ...rest } = s;
+  const { events: _events, eventLog: _log, firstPendingAt: _pending, lastPendingAt: _pendingLatest, ...rest } = s;
   return rest;
 }
 
@@ -3554,6 +3595,13 @@ function extractEvalScore(
     }
   }
   return null;
+}
+
+/** during-mode trend line for actionable events (replaces the retired during-eval per-step wakeups): last 5 points, empty when the log carries no eval lines */
+function duringTrend(log: string[], metricName: string): string {
+  const scores = parseDuringEvalScores(log, metricName);
+  if (!scores.length) return '';
+  return `训练中评测轨迹：${scores.slice(-5).map((x) => `step ${x.step}=${x.score}`).join(' → ')}`;
 }
 
 /** during mode: parse `step N  eval: {'metric': v, ...}` lines from the training log */
@@ -3746,6 +3794,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
         session.id,
         'during-eval',
         `训练中评测（step ${last.step}）：${session.evalPlan.metric.metricName} = ${last.score}。训练仍在进行，无需行动，仅供掌握趋势。`,
+        { notifyOnly: true },
       );
     }
     return;
@@ -3771,7 +3820,8 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
         await pushResearchEvent(
           session.id,
           'parallel-eval',
-          `检测到新 checkpoint ${latest.name}，已并行启动中期评测（卡 ${free.index}）。训练继续，评测结果会另行事件通知。`,
+          `检测到新 checkpoint ${latest.name}，已并行启动中期评测（卡 ${free.index}），结果可在评测任务页查看。训练继续，收口以训练完成后的最终评测为准。`,
+          { notifyOnly: true },
         );
       }
     }
@@ -3780,10 +3830,11 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
   if (task.status !== 'done') return;
   /* custom metric: scoring is on the model side (custom judge script / run_script) and swift eval cannot run it (the dataset is a custom identifier, not a benchmark name). On training completion push a train-done event instead and hand evaluation back to the model: it runs its own scoring script against the latest checkpoint (script completion wakes the conv separately), records the score via update_research, and compares it with the threshold itself. Set evaluating (watchResearchEval quietly skips without evalTaskId) to prevent duplicate pushes this tick. */
   if (session.evalPlan.metric.kind === 'custom') {
+    const trend = duringTrend(task.log, session.evalPlan.metric.metricName);
     await pushResearchEvent(
       session.id,
       'train-done',
-      `迭代 ${it.index} 训练完成。metric 是自定义判分（${session.evalPlan.metric.metricName}，阈值 ${session.evalPlan.threshold}${session.evalPlan.direction === 'lower' ? ' 以下' : ' 以上'}）：用自己的评测脚本对最新 checkpoint 打分（run_script 后台跑，完成后会自动通知），分数经 update_research 写进该迭代的 score；达标→总结成果并置 done，未达标且预算内→调整方案后 start_train 下一迭代。`,
+      `迭代 ${it.index} 训练完成。metric 是自定义判分（${session.evalPlan.metric.metricName}，阈值 ${session.evalPlan.threshold}${session.evalPlan.direction === 'lower' ? ' 以下' : ' 以上'}）：用自己的评测脚本对最新 checkpoint 打分（run_script 后台跑，完成后会自动通知），分数经 update_research 写进该迭代的 score；达标→总结成果并置 done，未达标且预算内→调整方案后 start_train 下一迭代。${trend ? `\n${trend}` : ''}`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'evaluating';
@@ -3794,7 +3845,7 @@ async function watchResearchTrain(session: ResearchSession): Promise<void> {
   if (session.evalPlan.mode === 'during') {
     const scores = parseDuringEvalScores(task.log, session.evalPlan.metric.metricName);
     const score = scores.length ? scores[scores.length - 1].score : null;
-    await finalizeResearchIteration(session, it.index, score, '训练完成（训练中评测口径）');
+    await finalizeResearchIteration(session, it.index, score, '训练完成（训练中评测口径）', duringTrend(task.log, session.evalPlan.metric.metricName));
     return;
   }
   /* Remote form: the checkpoint lives on the server (twinkle:// URI) and is scored through the same gateway with adapter_uri - no local card, no local checkpoint directory */
@@ -3919,6 +3970,8 @@ async function finalizeResearchIteration(
   index: number,
   score: number | null,
   label: string,
+  /* Optional during-mode trajectory line: the trend info the retired per-step wakeups used to carry, now folded into the actionable event */
+  trend?: string,
 ): Promise<void> {
   if (score === null || !Number.isFinite(score)) {
     await pushResearchEvent(
@@ -3943,7 +3996,7 @@ async function finalizeResearchIteration(
     await pushResearchEvent(
       session.id,
       'pass',
-      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，达到阈值 ${session.evalPlan.threshold}。研究达标——总结成果（最终 checkpoint 路径、各轮分数、数据版本谱系）给用户；可用 deploy_checkpoint 把最佳 checkpoint 直接部署成可对话服务（LoRA 免合并）或 export_checkpoint 固化/推 Hub，并用 update_research 置 done。${saveReminder}`,
+      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，达到阈值 ${session.evalPlan.threshold}。研究达标——总结成果（最终 checkpoint 路径、各轮分数、数据版本谱系）给用户；可用 deploy_checkpoint 把最佳 checkpoint 直接部署成可对话服务（LoRA 免合并）或 export_checkpoint 固化/推 Hub，并用 update_research 置 done。${trend ? `\n${trend}` : ''}${saveReminder}`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'done';
@@ -3957,7 +4010,7 @@ async function finalizeResearchIteration(
     await pushResearchEvent(
       session.id,
       'budget',
-      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，未达阈值 ${session.evalPlan.threshold}，且预算（${usedIter}/${session.budget.maxIterations} 轮）已用尽。停止迭代，向用户汇报各轮分数与判断（是数据问题还是方案上限），并用 update_research 置 escalated。${saveReminder}`,
+      `${label}：${session.evalPlan.metric.metricName} = ${score}${delta}，未达阈值 ${session.evalPlan.threshold}，且预算（${usedIter}/${session.budget.maxIterations} 轮）已用尽。停止迭代，向用户汇报各轮分数与判断（是数据问题还是方案上限），并用 update_research 置 escalated。${trend ? `\n${trend}` : ''}${saveReminder}`,
     );
     await mutateResearch(session.id, (s) => {
       s.status = 'escalated';
@@ -7724,6 +7777,26 @@ if (req.method === 'POST' && !seg0) {
                     ...(typeof x.evaluatedCkpt === 'string' && x.evaluatedCkpt ? { evaluatedCkpt: x.evaluatedCkpt } : {}),
                     ...(Number.isFinite(Number(x.lastEvalStep)) ? { lastEvalStep: Number(x.lastEvalStep) } : {}),
                   }));
+              }
+              /* Incremental ledger upsert (update_research / start_train): field-level merge by index - entries and fields not mentioned survive as-is, so the caller no longer echoes the whole array nor the watcher dedupe fields (evaluatedCkpt/lastEvalStep). Entries carrying only an index are dropped: iterations.length is the budget measure and a junk entry would inflate it. The whole-replace branch above stays for any legacy caller. */
+              if (Array.isArray(body.iterationsUpsert)) {
+                for (const raw of body.iterationsUpsert as Record<string, unknown>[]) {
+                  if (!raw || typeof raw !== 'object' || !Number.isInteger(raw.index)) continue;
+                  const idx = Number(raw.index);
+                  const entry: Partial<ResearchIteration> = {};
+                  if (typeof raw.dataVersion === 'string' && raw.dataVersion) entry.dataVersion = raw.dataVersion;
+                  if (typeof raw.trainTaskId === 'string' && raw.trainTaskId) entry.trainTaskId = raw.trainTaskId;
+                  if (typeof raw.evalTaskId === 'string' && raw.evalTaskId) entry.evalTaskId = raw.evalTaskId;
+                  if (typeof raw.note === 'string' && raw.note) entry.note = raw.note;
+                  if (raw.score !== null && raw.score !== undefined && raw.score !== '' && Number.isFinite(Number(raw.score))) entry.score = Number(raw.score);
+                  if (typeof raw.evaluatedCkpt === 'string' && raw.evaluatedCkpt) entry.evaluatedCkpt = raw.evaluatedCkpt;
+                  if (raw.lastEvalStep !== null && raw.lastEvalStep !== undefined && Number.isInteger(Number(raw.lastEvalStep))) entry.lastEvalStep = Number(raw.lastEvalStep);
+                  if (!Object.keys(entry).length) continue;
+                  const target = s.iterations.find((y) => y.index === idx);
+                  if (target) Object.assign(target, entry);
+                  else s.iterations.push({ index: idx, ...entry });
+                }
+                s.iterations.sort((a, b) => a.index - b.index);
               }
               if (body.trainConfig && typeof body.trainConfig === 'object') {
                 const tc = body.trainConfig as Record<string, unknown>;
